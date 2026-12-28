@@ -1,4 +1,11 @@
 {
+  "permissions": {
+    "allow": [
+      "Bash(npm test:*)",
+      "Bash(codex exec review:*)",
+      "Bash(python3 scripts/handoff_open.py:*)"
+    ]
+  },
   "hooks": {
     "Stop": [
       {
@@ -8,6 +15,11 @@
             "type": "command",
             "command": "bash \"$CLAUDE_PROJECT_DIR/scripts/hooks/validate.sh\"",
             "timeout": 600
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/hooks/handoff.py\"",
+            "timeout": 10
           }
         ]
       }

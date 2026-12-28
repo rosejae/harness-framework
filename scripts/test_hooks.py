@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BLOCK_HOOK = ROOT / "scripts" / "hooks" / "block-dangerous.sh"
 POLL_HOOK = ROOT / "scripts" / "hooks" / "block-poll-loop.sh"
 VALIDATE_HOOK = ROOT / "scripts" / "hooks" / "validate.sh"
+HANDOFF_HOOK = ROOT / "scripts" / "hooks" / "handoff.py"
 TDD_HOOKS = [
     ROOT / "scripts" / "hooks" / "tdd-guard.sh",
     ROOT / ".codex" / "hooks" / "tdd-guard.sh",
@@ -672,7 +673,7 @@ HANGUL = re.compile("[\uac00-\ud7a3\u3131-\u318e]")
 
 @pytest.mark.parametrize(
     "path",
-    [*TDD_HOOKS, BLOCK_HOOK, POLL_HOOK, VALIDATE_HOOK, RULES_HOOK, CODEX_HOOKS],
+    [*TDD_HOOKS, BLOCK_HOOK, POLL_HOOK, VALIDATE_HOOK, HANDOFF_HOOK, RULES_HOOK, CODEX_HOOKS],
     ids=lambda p: str(p.relative_to(ROOT)),
 )
 def test_hook_files_are_english_only(path):
@@ -687,9 +688,23 @@ def test_hook_files_are_english_only(path):
 
 def test_both_stop_hooks_run_the_shared_validate_script():
     claude = [c for _, c in _claude_hook_commands("Stop")]
-    assert claude == ['bash "$CLAUDE_PROJECT_DIR/scripts/hooks/validate.sh"'], claude
+    assert claude == ['bash "$CLAUDE_PROJECT_DIR/scripts/hooks/validate.sh"',
+                      'python3 "$CLAUDE_PROJECT_DIR/scripts/hooks/handoff.py"'], claude
     codex = [h["command"] for g in _codex_groups("Stop") for h in g["hooks"]]
     assert len(codex) == 1 and "scripts/hooks/validate.sh" in codex[0], codex
+
+
+def test_every_codex_skill_links_to_the_claude_skill_of_the_same_name():
+    """Codex reads .agents/skills/, and a link there that breaks takes the skill out of Codex with
+    no error. An empty folder is a failure too: it means no skill is shared."""
+    shared = sorted((ROOT / ".agents" / "skills").glob("*"))
+    assert shared, ".agents/skills/ shares no skill with Codex"
+    for entry in shared:
+        skill = ROOT / ".claude" / "skills" / entry.name
+        assert entry.is_symlink(), f"{entry.name}: a copy, not a link to .claude/skills"
+        assert not os.path.isabs(os.readlink(entry)), f"{entry.name}: an absolute link breaks in a clone"
+        assert entry.resolve() == skill, f"{entry.name}: resolves to {entry.resolve()}"
+        assert (skill / "SKILL.md").is_file(), f"{entry.name}: no SKILL.md behind the link"
 
 
 def test_every_wired_script_exists():
@@ -1004,6 +1019,149 @@ def test_rules_context_never_blocks(rules_repo, tmp_path, command):
     out = hook_output(proc)
     assert out.get("permissionDecision") in (None, "allow"), proc.stdout
     assert ("permissionDecision" in out) == ("updatedInput" in out), proc.stdout
+
+
+# --- handoff.py (Stop, Claude only) --------------------------------------
+# An auxiliary, not a guard: it asks for a handoff document, so unlike validate.sh every input it
+# cannot read ends in silence, never in a block.
+
+SESSION = "1a2b3c4d-0000-4000-8000-000000000000"
+HANDOFF_DOC = ".handoff/1a2b3c4d.md"
+ARTIFACT_WATCH = {"type": "monitor", "description": "live updates for artifact 42"}
+
+
+def turn(tokens, **over):
+    """A main-thread assistant record whose four usage fields sum to `tokens`."""
+    usage = {"input_tokens": 2, "cache_read_input_tokens": tokens - 302,
+             "cache_creation_input_tokens": 200, "output_tokens": 100}
+    return {"type": "assistant", "isSidechain": False, "entrypoint": "cli",
+            "message": {"model": "claude-opus-5-6", "usage": usage}, **over}
+
+
+def handoff_stop(project, records, **payload):
+    """One Stop in `project`, over a transcript of `records` (a str is written as a raw line).
+    A real transcript opens with records that carry no entrypoint, so this one does too. The payload
+    cwd is a subdirectory, where a `cd` leaves it: the project is CLAUDE_PROJECT_DIR."""
+    transcript = project / "transcript.jsonl"
+    lines = [{"type": "permission-mode"}, *records]
+    transcript.write_text(
+        "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in lines))
+    payload = {"session_id": SESSION, "transcript_path": str(transcript),
+               "cwd": str(project / "lib"), "permission_mode": "default", "stop_hook_active": False,
+               "background_tasks": [], "session_crons": [], **payload}
+    return run_hook(HANDOFF_HOOK, payload, env={**os.environ, "CLAUDE_PROJECT_DIR": str(project)})
+
+
+def handoff_reason(proc):
+    """The reason of a block, None for silence. Anything else on stdout fails the parse."""
+    assert proc.returncode == 0, proc.stderr
+    if not proc.stdout:
+        return None
+    out = json.loads(proc.stdout)
+    assert out["decision"] == "block", out
+    return out["reason"]
+
+
+def test_handoff_asks_for_the_document_below_the_threshold(tmp_path):
+    reason = handoff_reason(handoff_stop(tmp_path, [turn(199_999)]))
+    assert reason, "a turn that ends below the threshold still updates its document"
+    for part in ("`handoff`", "`write`", HANDOFF_DOC, "If no work is left", "`📝 Handoff`"):
+        assert part in reason, (part, reason)
+    assert "handoff_open.py" not in reason, reason
+
+
+def test_handoff_also_opens_the_next_session_from_the_threshold_up(tmp_path):
+    reason = handoff_reason(handoff_stop(tmp_path, [turn(200_000)]))
+    assert reason, "200,000 tokens is the threshold itself"
+    for part in ("`handoff`", "`write`", HANDOFF_DOC, "If no work is left", "`📝 Handoff`",
+                 f"`python3 scripts/handoff_open.py {HANDOFF_DOC}`",
+                 "not chained to any other"):  # chained, it misses its allow rule
+        assert part in reason, (part, reason)
+
+
+@pytest.mark.parametrize("tokens", [5_000, 250_000])
+def test_handoff_puts_a_failed_check_of_the_same_stop_first(tmp_path, tokens):
+    """validate.sh blocks at the same Stop and its checks do not run again on the retry, so a
+    reason that asked for the one line alone would talk Claude out of fixing it."""
+    reason = handoff_reason(handoff_stop(tmp_path, [turn(tokens)]))
+    assert "failure arrived" in reason, reason
+    assert reason.index("failure arrived") < reason.index("`handoff`"), "it comes before the document"
+    assert "above that line" in reason, "the fix may be reported above the one line"
+    for unresolved in ("could not fix", "could not run"):
+        assert unresolved in reason[reason.index("`📝 Handoff`"):], (unresolved, reason)
+
+
+@pytest.mark.parametrize("trailing", [
+    turn(900_000, isSidechain=True),
+    {"type": "user", "isSidechain": False, "message": {"content": "hi"}},
+    turn(302, message={"model": "<synthetic>", "usage": {
+        "input_tokens": 0, "output_tokens": 0,
+        "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}),
+], ids=["sidechain", "user", "synthetic"])
+def test_handoff_measures_the_last_real_main_thread_turn(tmp_path, trailing):
+    """The earlier 900k turn is what a compaction leaves behind: the last turn counts, not the
+    largest one."""
+    small = handoff_reason(handoff_stop(tmp_path, [turn(900_000), turn(5_000), trailing]))
+    assert small and "handoff_open.py" not in small, small
+    large = handoff_reason(handoff_stop(tmp_path, [turn(5_000), turn(250_000), trailing]))
+    assert large and "handoff_open.py" in large, large
+
+
+def test_handoff_falls_back_to_the_payload_cwd_for_the_project(tmp_path):
+    (tmp_path / ".handoff").mkdir()
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps(turn(5_000)) + "\n")
+    payload = {"session_id": SESSION, "transcript_path": str(transcript), "cwd": str(tmp_path)}
+    assert handoff_reason(run_hook(HANDOFF_HOOK, payload, env=env))
+    (tmp_path / ".handoff" / "1a2b3c4d.opened.md").write_text("x")
+    assert handoff_reason(run_hook(HANDOFF_HOOK, payload, env=env)) is None
+
+
+@pytest.mark.parametrize("payload", [
+    {"stop_hook_active": True},
+    {"background_tasks": [{"type": "subagent", "description": "build"}]},
+    {"background_tasks": [ARTIFACT_WATCH, {"type": "monitor", "description": "tail a log"}]},
+    {"session_crons": [{"id": "c1"}]},
+    {"permission_mode": "plan"},
+    {"agent_id": "a1"},
+    {"transcript_path": "/nonexistent/t.jsonl"},
+    {"session_id": None},
+], ids=["retry", "subagent", "other-monitor", "cron", "plan", "in-subagent", "no-transcript",
+        "no-session"])
+def test_handoff_stays_silent_when_the_turn_is_not_one_to_hand_over(tmp_path, payload):
+    assert handoff_reason(handoff_stop(tmp_path, [turn(5_000)])), "the baseline blocks"
+    assert handoff_reason(handoff_stop(tmp_path, [turn(5_000)], **payload)) is None
+
+
+def test_handoff_does_not_wait_for_an_artifact_subscription(tmp_path):
+    """It stays open for the whole session, so counting it as work would silence the hook for good."""
+    assert handoff_reason(handoff_stop(tmp_path, [turn(5_000)], background_tasks=[ARTIFACT_WATCH]))
+
+
+@pytest.mark.parametrize("records", [
+    [turn(250_000, entrypoint="sdk-cli")],
+    [turn(5_000), "{not json"],
+    [],
+], ids=["claude-p", "malformed", "no-turn"])
+def test_handoff_stays_silent_on_a_transcript_it_should_not_judge(tmp_path, records):
+    assert handoff_reason(handoff_stop(tmp_path, [turn(5_000)])), "the baseline blocks"
+    assert handoff_reason(handoff_stop(tmp_path, records)) is None
+
+
+def test_handoff_stays_silent_once_the_session_was_handed_over(tmp_path):
+    (tmp_path / ".handoff").mkdir()
+    (tmp_path / ".handoff" / "other123.opened.md").write_text("x")
+    assert handoff_reason(handoff_stop(tmp_path, [turn(250_000)])), "another session's handover"
+    (tmp_path / ".handoff" / "1a2b3c4d.opened.md").write_text("x")
+    assert handoff_reason(handoff_stop(tmp_path, [turn(250_000)])) is None
+
+
+@pytest.mark.parametrize("stdin", ["", "not json at all", "[]"])
+def test_handoff_never_blocks_on_input_it_cannot_read(stdin):
+    proc = subprocess.run([str(HANDOFF_HOOK)], input=stdin, cwd=ROOT, capture_output=True,
+                          text=True, timeout=60)
+    assert (proc.returncode, proc.stdout) == (0, ""), proc.stderr
 
 
 if __name__ == "__main__":
