@@ -15,7 +15,7 @@
 - {general rule (e.g. components go in components/, types are split out into types/)}
 
 ## Development process
-- CRITICAL: when implementing a new feature, always write the tests first, then write the implementation that makes them pass (TDD)
+- CRITICAL: when implementing a new feature, always write the tests first, then write the implementation that makes them pass (TDD). The procedure, for Claude and Codex alike, is the `tdd` skill (`.claude/skills/tdd/SKILL.md`): red → green → refactor, then one review by the other model
 - Commit messages follow the conventional commits format (feat:, fix:, docs:, refactor:)
 
 ## Commands
