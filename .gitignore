@@ -18,6 +18,9 @@ phases/**/step*-output.json
 # Per-session handoff documents — local, never committed
 .handoff/
 
+# Playwright MCP snapshots and logs
+.playwright-mcp/
+
 # Python build artifacts
 __pycache__/
 *.pyc
